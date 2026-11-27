@@ -1308,16 +1308,24 @@ static void handle_client_http(long client_fd, const char* req, size_t req_len) 
 
     if (strncmp(req, "POST /api/config", 16) == 0) {
         const char* body = strstr(req, "\r\n\r\n");
-        if (body) {
-            body += 4;
-            OverlayConfig new_cfg = g_config;
-            parse_config_json(body, &new_cfg);
-            config_save(&new_cfg, "/data/overlay/config.ini");
-            g_config = new_cfg;
-            g_config_changed = true;
-            LOG_INFO("Config updated via HTTP Web Settings and marked dirty!");
+        if (!body) {
+            const char resp[] = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"status\":\"error\",\"message\":\"missing_body\"}";
+            socket_send_all(client_fd, resp, sizeof(resp) - 1);
+            return;
         }
 
+        body += 4;
+        OverlayConfig new_cfg = g_config;
+        parse_config_json(body, &new_cfg);
+        if (!config_save(&new_cfg, "/data/overlay/config.ini")) {
+            const char resp[] = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"status\":\"error\",\"message\":\"config_save_failed\"}";
+            socket_send_all(client_fd, resp, sizeof(resp) - 1);
+            return;
+        }
+
+        g_config = new_cfg;
+        g_config_changed = true;
+        LOG_INFO("Config updated via HTTP Web Settings and marked dirty!");
         const char resp[] = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
         socket_send_all(client_fd, resp, sizeof(resp) - 1);
         return;
@@ -1326,7 +1334,11 @@ static void handle_client_http(long client_fd, const char* req, size_t req_len) 
     if (strncmp(req, "POST /api/reset", 15) == 0) {
         OverlayConfig new_cfg;
         config_set_defaults(&new_cfg);
-        config_save(&new_cfg, "/data/overlay/config.ini");
+        if (!config_save(&new_cfg, "/data/overlay/config.ini")) {
+            const char resp[] = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"status\":\"error\",\"message\":\"config_save_failed\"}";
+            socket_send_all(client_fd, resp, sizeof(resp) - 1);
+            return;
+        }
         g_config = new_cfg;
         g_config_changed = true;
         LOG_INFO("Config reset to defaults via HTTP Web Settings!");

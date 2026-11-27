@@ -410,28 +410,6 @@ static void build_hud(MonoDomain* domain, MonoImage* pui_img,
     LOG_INFO("HUD built with %d active metrics at Y=%.1f (scale=%.2f)", placed_count, bar_y, scale);
 }
 
-static float parse_float_simple(const char* s) {
-    if (!s) return 0.0f;
-    float res = 0.0f;
-    float fact = 1.0f;
-    bool point = false;
-    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
-    for (; *s; s++) {
-        if (*s == '.') {
-            point = true;
-            continue;
-        }
-        int d = *s - '0';
-        if (d >= 0 && d <= 9) {
-            if (point) fact /= 10.0f;
-            res = res * 10.0f + (float)d;
-        } else {
-            break;
-        }
-    }
-    return res * fact;
-}
-
 struct OrbisKernelTimespec {
     int64_t tv_sec;
     int64_t tv_nsec;
@@ -572,94 +550,179 @@ struct DceIoctlArg {
 };
 
 static int s_dce_fd = -1;
-static uint64_t s_prev_flip_count = 0;
-static uint64_t s_prev_time_ns = 0;
-static float s_dce_fps = 0.0f;
-static bool s_dce_logged_open = false;
+static uint64_t s_dce_prev_words[12] = {};
+static uint64_t s_dce_prev_time_ns = 0;
+static unsigned s_dce_warmup_deltas = 1;
+static unsigned s_dce_open_failures = 0;
+static unsigned s_dce_ioctl_failures = 0;
+static bool s_dce_have_baseline = false;
 static bool s_dce_logged_ioctl = false;
 static int s_fps_source_logged = -1;
+static unsigned s_dce_candidate_streak[12] = {};
+static int s_dce_candidate_last_rate[12] = {};
 
-static float sample_dce_hardware_fps(void) {
-    if (!ptr_syscall) return 0.0f;
-    if (s_dce_fd < 0 && !s_dce_logged_open) {
+static void reset_dce_sampler() {
+    memset(s_dce_prev_words, 0, sizeof(s_dce_prev_words));
+    memset(s_dce_candidate_streak, 0, sizeof(s_dce_candidate_streak));
+    memset(s_dce_candidate_last_rate, 0, sizeof(s_dce_candidate_last_rate));
+    s_dce_prev_time_ns = 0;
+    s_dce_warmup_deltas = 1;
+    s_dce_have_baseline = false;
+}
+
+static int validated_fps(double fps) {
+    if (!(fps >= 1.0 && fps <= 245.0)) return 0;
+    int rounded = static_cast<int>(fps + 0.5);
+    return rounded > 120 ? 120 : rounded;
+}
+
+static int rate_from_counter(uint64_t current, uint64_t previous, uint64_t elapsed_ns) {
+    if (current < previous || elapsed_ns == 0) return 0;
+    const uint64_t delta = current - previous;
+    const double fps = static_cast<double>(delta) * 1000000000.0 /
+                       static_cast<double>(elapsed_ns);
+    return validated_fps(fps);
+}
+
+static int sample_dce_hardware_fps() {
+    if (!ptr_syscall) return 0;
+    if (s_dce_fd < 0) {
         s_dce_fd = (int)__syscall(5 /* SYS_open */, "/dev/dce", 2 /* O_RDWR */, 0);
         if (s_dce_fd < 0) {
             s_dce_fd = (int)__syscall(5 /* SYS_open */, "/dev/dce", 0 /* O_RDONLY */, 0);
         }
+        if (s_dce_fd < 0) {
+            ++s_dce_open_failures;
+            if (s_dce_open_failures == 1 || s_dce_open_failures % 15 == 0) {
+                LOG_WARN("DCE open failed; will retry (failures=%u)", s_dce_open_failures);
+            }
+            return 0;
+        }
+        s_dce_open_failures = 0;
         LOG_INFO("DCE: open(/dev/dce) -> fd=%d", s_dce_fd);
-        s_dce_logged_open = true;
     }
-    if (s_dce_fd >= 0) {
-        uint8_t out[0x60];
-        memset(out, 0, sizeof(out));
 
-        DceIoctlArg arg;
-        memset(&arg, 0, sizeof(arg));
-        arg.selector = 0x10000000AULL;
-        arg.mask = 0x8000000000ULL;
-        arg.output = (uint64_t)out;
+    uint8_t out[0x60] = {};
+    DceIoctlArg arg{};
+    arg.selector = 0x10000000AULL;
+    arg.mask = 0x8000000000ULL;
+    arg.output = reinterpret_cast<uint64_t>(out);
 
-        int rc = -1;
-        if (sys_ioctl) {
-            rc = sys_ioctl(s_dce_fd, 0x80308217UL, &arg);
-            if (rc != 0) {
-                rc = sys_ioctl(s_dce_fd, (unsigned long)0xFFFFFFFF80308217ULL, &arg);
-            }
-        }
+    int rc = -1;
+    if (sys_ioctl) {
+        rc = sys_ioctl(s_dce_fd, 0x80308217UL, &arg);
         if (rc != 0) {
-            long sys_rc = __syscall(54 /* SYS_ioctl */, s_dce_fd, 0x80308217UL, &arg);
-            if (sys_rc != 0) {
-                sys_rc = __syscall(54 /* SYS_ioctl */, s_dce_fd, 0xFFFFFFFF80308217UL, &arg);
-            }
-            if (sys_rc == 0) rc = 0;
-        }
-
-        if (!s_dce_logged_ioctl) {
-            uint64_t initial_count = *(uint64_t*)(out + 8);
-            LOG_INFO("DCE: ioctl result rc=%d, initial flip_count=%llu (sys_ioctl=%p)",
-                     rc, (unsigned long long)initial_count, (void*)sys_ioctl);
-            s_dce_logged_ioctl = true;
-        }
-
-        if (rc == 0) {
-            uint64_t flip_count = *(uint64_t*)(out + 8);
-            struct { long tv_sec; long tv_nsec; } ts = {0, 0};
-            // FreeBSD CLOCK_MONOTONIC is 4 (not 1!). 1 is CLOCK_VIRTUAL.
-            if (sceKernelClockGettime) {
-                sceKernelClockGettime(4 /* CLOCK_MONOTONIC */, &ts);
-            } else {
-                __syscall(232 /* SYS_clock_gettime */, 4, &ts);
-            }
-            if (ts.tv_sec == 0 && ts.tv_nsec == 0) {
-                if (sceKernelClockGettime) {
-                    sceKernelClockGettime(0 /* CLOCK_REALTIME */, &ts);
-                } else {
-                    __syscall(232, 0, &ts);
-                }
-            }
-            uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-
-            if (s_prev_time_ns != 0 && now_ns > s_prev_time_ns) {
-                double dt = (double)(now_ns - s_prev_time_ns) * 1e-9;
-                if (dt >= 0.20) {
-                    if (flip_count >= s_prev_flip_count) {
-                        uint64_t delta = flip_count - s_prev_flip_count;
-                        float raw = (float)((double)delta / dt);
-                        if (raw >= 0.0f && raw <= 245.0f) {
-                            s_dce_fps = raw;
-                        }
-                    }
-                    s_prev_flip_count = flip_count;
-                    s_prev_time_ns = now_ns;
-                }
-            } else {
-                s_prev_flip_count = flip_count;
-                s_prev_time_ns = now_ns;
-            }
-            return s_dce_fps;
+            rc = sys_ioctl(s_dce_fd, (unsigned long)0xFFFFFFFF80308217ULL, &arg);
         }
     }
-    return 0.0f;
+    if (rc != 0) {
+        long sys_rc = __syscall(54 /* SYS_ioctl */, s_dce_fd, 0x80308217UL, &arg);
+        if (sys_rc != 0) {
+            sys_rc = __syscall(54 /* SYS_ioctl */, s_dce_fd, 0xFFFFFFFF80308217UL, &arg);
+        }
+        if (sys_rc == 0) rc = 0;
+    }
+
+    if (!s_dce_logged_ioctl) {
+        uint64_t initial_count = 0;
+        memcpy(&initial_count, out + 8, sizeof(initial_count));
+        LOG_INFO("DCE: ioctl result rc=%d, initial flip_count=%llu (sys_ioctl=%p)",
+                 rc, (unsigned long long)initial_count, (void*)sys_ioctl);
+        s_dce_logged_ioctl = true;
+    }
+
+    if (rc != 0) {
+        ++s_dce_ioctl_failures;
+        if (s_dce_ioctl_failures == 1 || s_dce_ioctl_failures >= 8) {
+            LOG_WARN("DCE query failed (consecutive failures=%u)", s_dce_ioctl_failures);
+        }
+        if (s_dce_ioctl_failures >= 8) {
+            __syscall(6 /* SYS_close */, s_dce_fd);
+            s_dce_fd = -1;
+            s_dce_ioctl_failures = 0;
+            reset_dce_sampler();
+        }
+        return 0;
+    }
+    s_dce_ioctl_failures = 0;
+
+    struct { long tv_sec; long tv_nsec; } ts = {};
+    long clock_rc = sceKernelClockGettime
+        ? sceKernelClockGettime(4 /* CLOCK_MONOTONIC */, &ts)
+        : -1;
+    if (clock_rc != 0) {
+        clock_rc = __syscall(232 /* SYS_clock_gettime */, 4, &ts);
+    }
+    if (clock_rc != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0 ||
+        ts.tv_nsec >= 1000000000L) {
+        return 0;
+    }
+
+    const uint64_t now_ns = static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
+                            static_cast<uint64_t>(ts.tv_nsec);
+    uint64_t words[12] = {};
+    memcpy(words, out, sizeof(words));
+
+    if (!s_dce_have_baseline || now_ns <= s_dce_prev_time_ns ||
+        now_ns - s_dce_prev_time_ns > 3000000000ULL) {
+        memcpy(s_dce_prev_words, words, sizeof(words));
+        s_dce_prev_time_ns = now_ns;
+        s_dce_have_baseline = true;
+        s_dce_warmup_deltas = 1;
+        memset(s_dce_candidate_streak, 0, sizeof(s_dce_candidate_streak));
+        memset(s_dce_candidate_last_rate, 0, sizeof(s_dce_candidate_last_rate));
+        return 0;
+    }
+
+    const uint64_t elapsed_ns = now_ns - s_dce_prev_time_ns;
+    if (elapsed_ns < 200000000ULL) return 0;
+
+    if (s_dce_warmup_deltas != 0) {
+        --s_dce_warmup_deltas;
+        memcpy(s_dce_prev_words, words, sizeof(words));
+        s_dce_prev_time_ns = now_ns;
+        memset(s_dce_candidate_streak, 0, sizeof(s_dce_candidate_streak));
+        memset(s_dce_candidate_last_rate, 0, sizeof(s_dce_candidate_last_rate));
+        return 0;
+    }
+
+    int selected_fps = rate_from_counter(words[1], s_dce_prev_words[1], elapsed_ns);
+    if (selected_fps != 0) {
+        memset(s_dce_candidate_streak, 0, sizeof(s_dce_candidate_streak));
+        memset(s_dce_candidate_last_rate, 0, sizeof(s_dce_candidate_last_rate));
+    } else {
+        unsigned best_streak = 0;
+        for (size_t i = 0; i < 12; ++i) {
+            const int candidate_fps =
+                rate_from_counter(words[i], s_dce_prev_words[i], elapsed_ns);
+            if (candidate_fps == 0) {
+                s_dce_candidate_streak[i] = 0;
+                s_dce_candidate_last_rate[i] = 0;
+                continue;
+            }
+
+            const int previous_rate = s_dce_candidate_last_rate[i];
+            const int difference = previous_rate > candidate_fps
+                ? previous_rate - candidate_fps
+                : candidate_fps - previous_rate;
+            if (previous_rate != 0 && difference <= 12) {
+                ++s_dce_candidate_streak[i];
+            } else {
+                s_dce_candidate_streak[i] = 1;
+            }
+            s_dce_candidate_last_rate[i] = candidate_fps;
+
+            if (s_dce_candidate_streak[i] >= 2 &&
+                s_dce_candidate_streak[i] > best_streak) {
+                best_streak = s_dce_candidate_streak[i];
+                selected_fps = candidate_fps;
+            }
+        }
+    }
+
+    memcpy(s_dce_prev_words, words, sizeof(words));
+    s_dce_prev_time_ns = now_ns;
+    return selected_fps;
 }
 
 static float get_fps_reading(void) {
@@ -676,18 +739,22 @@ static float get_fps_reading(void) {
             uint8_t buf[128] = {0};
             long n = __syscall(3, fd, buf, sizeof(buf));
             __syscall(6, fd);
-            if (n >= 32) {
-                uint32_t magic = *(uint32_t*)buf;
+            if (n >= 20) {
+                uint32_t magic = 0;
+                float fps = 0.0f;
+                memcpy(&magic, buf, sizeof(magic));
+                memcpy(&fps, buf + 16, sizeof(fps));
                 if (magic == 0x4F465053u) { /* 'OFPS' */
                     uint8_t valid = buf[12];
-                    if (valid) {
-                        float fps = *(float*)(buf + 16);
-                        if (fps > 0.0f && fps <= 245.0f) {
+                    if (valid && fps > 0.0f && fps <= 245.0f) {
+                        const int display_fps = validated_fps(fps);
+                        if (display_fps > 0) {
                             if (s_fps_source_logged != 1) {
-                                LOG_INFO("FPS source: seqlock file %s (fps=%.1f)", sample_paths[i], fps);
+                                LOG_INFO("FPS source: shared sample %s (fps=%d)",
+                                         sample_paths[i], display_fps);
                                 s_fps_source_logged = 1;
                             }
-                            return fps;
+                            return static_cast<float>(display_fps);
                         }
                     }
                 }
@@ -695,39 +762,14 @@ static float get_fps_reading(void) {
         }
     }
 
-    // 2. Try reading /system_tmp or /data txt files
-    const char* txt_paths[] = {
-        "/system_tmp/ps5_fps.txt",
-        "/system_tmp/fps.txt",
-        "/data/overlay/fps.txt"
-    };
-    for (size_t i = 0; i < sizeof(txt_paths) / sizeof(txt_paths[0]); i++) {
-        long fd = __syscall(5, txt_paths[i], 0 /* O_RDONLY */, 0);
-        if (fd >= 0) {
-            char txt[32] = {0};
-            long n = __syscall(3, fd, txt, sizeof(txt) - 1);
-            __syscall(6, fd);
-            if (n > 0) {
-                float f = parse_float_simple(txt);
-                if (f > 0.0f && f <= 245.0f) {
-                    if (s_fps_source_logged != 2) {
-                        LOG_INFO("FPS source: txt file %s (fps=%.1f)", txt_paths[i], f);
-                        s_fps_source_logged = 2;
-                    }
-                    return f;
-                }
-            }
-        }
-    }
-
-    // 3. Hardware Display Controller Engine fallback (/dev/dce flip counter)
-    float dce_fps = sample_dce_hardware_fps();
-    if (dce_fps > 0.0f && dce_fps <= 245.0f) {
+    // Ignore plain-text files: they have no freshness indicator and can show stale FPS.
+    const int dce_fps = sample_dce_hardware_fps();
+    if (dce_fps > 0) {
         if (s_fps_source_logged != 3) {
-            LOG_INFO("FPS source: /dev/dce hardware flips active (fps=%.1f)", dce_fps);
+            LOG_INFO("FPS source: /dev/dce counter active (fps=%d)", dce_fps);
             s_fps_source_logged = 3;
         }
-        return dce_fps;
+        return static_cast<float>(dce_fps);
     }
 
     return 0.0f;

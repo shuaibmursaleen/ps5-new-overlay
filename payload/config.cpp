@@ -34,6 +34,18 @@ static bool ci_streq(const char* a, const char* b) {
     return (*a == '\0' && *b == '\0');
 }
 
+static bool ci_starts_with(const char* value, const char* prefix) {
+    if (!value || !prefix) return false;
+    while (*prefix) {
+        char a = (*value >= 'A' && *value <= 'Z') ? (*value + 32) : *value;
+        char b = (*prefix >= 'A' && *prefix <= 'Z') ? (*prefix + 32) : *prefix;
+        if (a != b) return false;
+        value++;
+        prefix++;
+    }
+    return true;
+}
+
 const char* metric_type_to_str(MetricType type) {
     switch (type) {
         case METRIC_FPS: return "fps";
@@ -67,6 +79,27 @@ MetricType str_to_metric_type(const char* str) {
     if (ci_streq(str, "pwr") || ci_streq(str, "power") || ci_streq(str, "soc_power")) return METRIC_POWER;
     if (ci_streq(str, "ip")) return METRIC_IP;
     return METRIC_FPS;
+}
+
+static bool try_metric_section_type(const char* section, MetricType* type) {
+    if (!section || !type) return false;
+    const char* name = ci_starts_with(section, "metric_") ? section + 7 : section;
+
+    for (int i = 0; i < METRIC_COUNT; i++) {
+        const MetricType candidate = (MetricType)i;
+        if (ci_streq(name, metric_type_to_str(candidate))) {
+            *type = candidate;
+            return true;
+        }
+    }
+
+    if (ci_streq(name, "cpu_load") || ci_streq(name, "cpuload")) *type = METRIC_CPU_LOAD;
+    else if (ci_streq(name, "cpu_clk") || ci_streq(name, "cpuclk")) *type = METRIC_CPU_CLK;
+    else if (ci_streq(name, "gpu_clk") || ci_streq(name, "gpuclk")) *type = METRIC_GPU_CLK;
+    else if (ci_streq(name, "m2") || ci_streq(name, "nvme")) *type = METRIC_SSD;
+    else if (ci_streq(name, "power") || ci_streq(name, "soc_power")) *type = METRIC_POWER;
+    else return false;
+    return true;
 }
 
 static int hex_char_to_int(char c) {
@@ -227,15 +260,15 @@ bool config_load(OverlayConfig* cfg, const char* path) {
     long fd = __syscall(SYS_open, path, O_RDONLY, 0);
     const char* loaded_path = path;
     if (fd < 0) {
-        fd = __syscall(SYS_open, "/data/ps5_overlay.ini", O_RDONLY, 0);
-        if (fd >= 0) {
-            loaded_path = "/data/ps5_overlay.ini";
-        }
-    }
-    if (fd < 0) {
         fd = __syscall(SYS_open, "/user/data/overlay/config.ini", O_RDONLY, 0);
         if (fd >= 0) {
             loaded_path = "/user/data/overlay/config.ini";
+        }
+    }
+    if (fd < 0) {
+        fd = __syscall(SYS_open, "/data/ps5_overlay.ini", O_RDONLY, 0);
+        if (fd >= 0) {
+            loaded_path = "/data/ps5_overlay.ini";
         }
     }
     if (fd < 0) {
@@ -345,7 +378,8 @@ bool config_load(OverlayConfig* cfg, const char* path) {
                 }
             }
         } else {
-            MetricType mt = str_to_metric_type(section);
+            MetricType mt;
+            if (!try_metric_section_type(section, &mt)) continue;
             if (ci_streq(key, "enabled")) {
                 cfg->metrics[mt].enabled = parse_bool(val, cfg->metrics[mt].enabled);
             } else if (ci_streq(key, "color")) {
@@ -391,6 +425,40 @@ bool config_load(OverlayConfig* cfg, const char* path) {
     }
 
     LOG_INFO("Config loaded successfully from %s", loaded_path);
+    return true;
+}
+
+static bool write_config_file(const char* path, const char* data, size_t length, bool required) {
+    long fd = __syscall(SYS_open, path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) {
+        if (required) LOG_ERROR("Failed to open %s for writing (fd=%ld)", path, fd);
+        else LOG_WARN("Failed to open optional config mirror %s (fd=%ld)", path, fd);
+        return false;
+    }
+
+    size_t written_total = 0;
+    while (written_total < length) {
+        long written = __syscall(
+            SYS_write, fd, data + written_total, length - written_total);
+        if (written <= 0) {
+            if (required) LOG_ERROR("Failed writing config %s", path);
+            else LOG_WARN("Failed writing optional config mirror %s", path);
+            __syscall(SYS_close, fd);
+            return false;
+        }
+        written_total += static_cast<size_t>(written);
+    }
+
+    const bool synced = __syscall(SYS_fsync, fd) == 0;
+    const bool closed = __syscall(SYS_close, fd) == 0;
+    if (!synced || !closed) {
+        if (required) LOG_ERROR("Failed to flush config %s (fsync=%d close=%d)",
+                                path, synced ? 1 : 0, closed ? 1 : 0);
+        else LOG_WARN("Failed to flush optional config mirror %s", path);
+        return false;
+    }
+
+    LOG_INFO("Config saved successfully to %s", path);
     return true;
 }
 
@@ -454,26 +522,19 @@ bool config_save(const OverlayConfig* cfg, const char* path) {
         );
     }
 
-    long fd = __syscall(SYS_open, path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-    if (fd >= 0) {
-        __syscall(SYS_write, fd, buf, len);
-        __syscall(SYS_fsync, fd);
-        __syscall(SYS_close, fd);
-        LOG_INFO("Config saved successfully to %s", path);
-    } else {
-        LOG_ERROR("Failed to open %s for writing (fd=%ld)", path, fd);
+    if (len <= 0 || static_cast<size_t>(len) >= sizeof(buf)) {
+        LOG_ERROR("Generated config is too large to save");
+        return false;
     }
 
-    // Mirror to /data/ps5_overlay.ini as a guaranteed root fallback
+    const bool saved = write_config_file(path, buf, static_cast<size_t>(len), true);
+    if (!saved) return false;
+
+    // Keep the legacy path as a backup after writing the canonical config.
     if (strcmp(path, "/data/ps5_overlay.ini") != 0) {
-        long mfd = __syscall(SYS_open, "/data/ps5_overlay.ini", O_WRONLY | O_CREAT | O_TRUNC, 0666);
-        if (mfd >= 0) {
-            __syscall(SYS_write, mfd, buf, len);
-            __syscall(SYS_fsync, mfd);
-            __syscall(SYS_close, mfd);
-            LOG_INFO("Config mirror backup saved to /data/ps5_overlay.ini");
-        }
+        (void)write_config_file(
+            "/data/ps5_overlay.ini", buf, static_cast<size_t>(len), false);
     }
 
-    return (fd >= 0);
+    return true;
 }

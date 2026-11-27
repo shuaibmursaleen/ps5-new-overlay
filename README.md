@@ -11,7 +11,7 @@ The overlay renders on top of any game and the `SceShellUI` system menu using na
 ## ✨ Key Features
 
 - 📊 **12 Real-Time Telemetry Metrics**:
-  1. **FPS** — Hardware frame rate via display controller flip counter (`/dev/dce`) plus a software fallback using `SceVshAppSystem` hooks.
+  1. **FPS** — Frame rate from a validated shared FPS sample when available, with a display-controller flip-counter (`/dev/dce`) fallback.
   2. **CPU** — AMD Zen 2 core temperature (`sceKernelGetCpuTemperature`).
   3. **LOAD** — Total CPU utilization percentage calculated based on thread execution time.
   4. **CCLK** — Current CPU core frequency in MHz (`sceKernelGetCpuCoreClock` / `sceKernelGetCpuFrequency`).
